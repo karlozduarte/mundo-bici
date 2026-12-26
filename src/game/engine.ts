@@ -303,6 +303,7 @@ export class BikeGameEngine {
     this.bike.root.position.set(this.posX, 0.035, this.posZ);
     this.bike.root.rotation.y = this.heading;
     this.scene.add(this.bike.root);
+    this.npcs.setBikeMount(this.bike.leanPivot);
 
     this.audio = new BikeAudio();
 
@@ -407,6 +408,21 @@ export class BikeGameEngine {
     this.bike.root.rotation.y = this.heading;
     this.focusCanvas();
     this.emitHud();
+  }
+
+  public startNewGame() {
+    this.distanceMeters = 0;
+    this.visitedIds = new Set<string>(['plaza']);
+    this.currentDistrict = 'Plaza Mayor';
+    this.pendingDiscovery = null;
+    this.discoveryTimer = 0;
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    this.started = true;
+    this.resetRide();
   }
 
   public setCameraMode(mode: CameraMode) {
@@ -668,6 +684,7 @@ export class BikeGameEngine {
       dt,
       this.posX,
       this.posZ,
+      this.heading,
       Math.abs(this.speed) * 3.6,
       this.started,
       this.gameOver,

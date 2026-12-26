@@ -31,6 +31,7 @@ interface NpcConfig {
 interface NpcEntity {
   config: NpcConfig;
   group: THREE.Group;
+  ring: THREE.Mesh;
   leftLeg: THREE.Mesh;
   rightLeg: THREE.Mesh;
   leftArm: THREE.Mesh;
@@ -63,6 +64,7 @@ interface NpcEntity {
   socialStartedBeyondResume: boolean;
   lastPlayerTypingAt: number;
   followingPlayer: boolean;
+  ridingBike: boolean;
 }
 
 const NPC_CONFIGS: NpcConfig[] = [
@@ -254,6 +256,7 @@ const PLAYER_APPROACH_RADIUS = 5.0;
 const PLAYER_SOCIAL_STOP_RADIUS = 6.0;
 const PLAYER_SOCIAL_RESUME_RADIUS = 8.0;
 const FOLLOW_STOP_DISTANCE = 3.0;
+const DISMOUNT_MAX_SPEED_KMH = 1.2;
 const NPC_RADIUS = 0.44;
 const APPROACH_COOLDOWN_SEC = 10.5;
 const COLLISION_COOLDOWN_SEC = 6.0;
@@ -262,6 +265,7 @@ const PEER_INTERACTION_RADIUS = 3.4;
 const PEER_COOLDOWN_SEC = 18.0;
 
 const _projVec = new THREE.Vector3();
+const _worldPos = new THREE.Vector3();
 
 function dampAngle(current: number, target: number, lambda: number, dt: number): number {
   const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
@@ -269,12 +273,19 @@ function dampAngle(current: number, target: number, lambda: number, dt: number):
 }
 
 export class NpcManager {
+  private scene: THREE.Scene;
+  private bikeMount: THREE.Object3D | null = null;
   private npcs: NpcEntity[] = [];
   private disposables: { dispose: () => void }[] = [];
   private lastGlobalApiCallAt = -Infinity;
   private elapsed = 0;
+  private latestPlayerX = 0;
+  private latestPlayerZ = 0;
+  private latestPlayerHeading = 0;
+  private latestPlayerSpeedKmh = 0;
 
   constructor(scene: THREE.Scene) {
+    this.scene = scene;
     const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
       this.disposables.push(g);
       return g;
@@ -400,6 +411,7 @@ export class NpcManager {
       this.npcs.push({
         config: cfg,
         group,
+        ring,
         leftLeg,
         rightLeg,
         leftArm,
@@ -432,8 +444,13 @@ export class NpcManager {
         socialStartedBeyondResume: false,
         lastPlayerTypingAt: -Infinity,
         followingPlayer: false,
+        ridingBike: false,
       });
     });
+  }
+
+  public setBikeMount(mount: THREE.Object3D) {
+    this.bikeMount = mount;
   }
 
   public getRadius(): number {
@@ -441,11 +458,13 @@ export class NpcManager {
   }
 
   public getPositions(): { id: NpcId; x: number; z: number }[] {
-    return this.npcs.map((n) => ({
-      id: n.config.id,
-      x: n.group.position.x,
-      z: n.group.position.z,
-    }));
+    return this.npcs
+      .filter((n) => !n.ridingBike)
+      .map((n) => ({
+        id: n.config.id,
+        x: n.group.position.x,
+        z: n.group.position.z,
+      }));
   }
 
   public pushOut(id: NpcId, newX: number, newZ: number) {
@@ -458,8 +477,19 @@ export class NpcManager {
   public reset() {
     this.lastGlobalApiCallAt = -Infinity;
     this.npcs.forEach((npc) => {
+      if (npc.ridingBike) {
+        this.dismountNpcToWorld(npc, npc.config.waypoints[0][0], npc.config.waypoints[0][1]);
+      }
       const [sx, sz] = npc.config.waypoints[0];
       npc.group.position.set(sx, 0.09, sz);
+      npc.group.rotation.set(0, 0, 0);
+      npc.ring.visible = true;
+      npc.leftLeg.position.y = 0.44;
+      npc.rightLeg.position.y = 0.44;
+      npc.leftLeg.rotation.set(0, 0, 0);
+      npc.rightLeg.rotation.set(0, 0, 0);
+      npc.leftArm.rotation.set(0, 0, 0);
+      npc.rightArm.rotation.set(0, 0, 0);
       npc.waypointIndex = 1;
       npc.energy = npc.config.initialEnergy;
       npc.mood = npc.config.initialMood;
@@ -484,13 +514,63 @@ export class NpcManager {
       npc.socialStartedBeyondResume = false;
       npc.lastPlayerTypingAt = -Infinity;
       npc.followingPlayer = false;
+      npc.ridingBike = false;
     });
+  }
+
+  private mountNpcOnBike(npc: NpcEntity): boolean {
+    if (!this.bikeMount) return false;
+    if (this.npcs.some((n) => n.ridingBike && n.config.id !== npc.config.id)) {
+      return false;
+    }
+    this.bikeMount.add(npc.group);
+    npc.group.position.set(0, 0.04, 0.72);
+    npc.group.rotation.set(0, Math.PI, 0);
+    npc.ring.visible = false;
+    // Seated comfortably on the rear rack facing forward alongside the cyclist
+    npc.leftLeg.position.y = 0.62;
+    npc.rightLeg.position.y = 0.62;
+    npc.leftLeg.rotation.set(-1.05, 0, -0.24);
+    npc.rightLeg.rotation.set(-1.05, 0, 0.24);
+    npc.leftArm.rotation.set(-0.75, 0, 0.14);
+    npc.rightArm.rotation.set(-0.75, 0, -0.14);
+    npc.ridingBike = true;
+    npc.followingPlayer = false;
+    npc.socialStopActive = false;
+    npc.socialSuppressedUntilExit = false;
+    npc.chatTimer = 0;
+    npc.chatPartnerId = null;
+    npc.restingTimer = 0;
+    return true;
+  }
+
+  private dismountNpcToWorld(npc: NpcEntity, x: number, z: number) {
+    this.scene.add(npc.group);
+    npc.group.position.set(x, 0.09, z);
+    npc.group.rotation.set(
+      0,
+      Math.atan2(this.latestPlayerX - x, this.latestPlayerZ - z),
+      0
+    );
+    npc.ring.visible = true;
+    npc.leftLeg.position.y = 0.44;
+    npc.rightLeg.position.y = 0.44;
+    npc.leftLeg.rotation.set(0, 0, 0);
+    npc.rightLeg.rotation.set(0, 0, 0);
+    npc.leftArm.rotation.set(0, 0, 0);
+    npc.rightArm.rotation.set(0, 0, 0);
+    npc.ridingBike = false;
+    npc.followingPlayer = false;
+    npc.socialStopActive = false;
+    npc.socialStartedBeyondResume = false;
+    npc.socialSuppressedUntilExit = true;
   }
 
   public engageSocialStop(id: NpcId, playerX: number, playerZ: number) {
     const npc = this.npcs.find((n) => n.config.id === id);
-    if (!npc) return;
-    const dist = Math.hypot(npc.group.position.x - playerX, npc.group.position.z - playerZ);
+    if (!npc || npc.ridingBike) return;
+    npc.group.getWorldPosition(_worldPos);
+    const dist = Math.hypot(_worldPos.x - playerX, _worldPos.z - playerZ);
     npc.socialStopActive = true;
     npc.socialSuppressedUntilExit = false;
     npc.socialStartedBeyondResume = dist > PLAYER_SOCIAL_RESUME_RADIUS;
@@ -502,8 +582,9 @@ export class NpcManager {
 
   public notifyPlayerTyping(id: NpcId, playerX: number, playerZ: number) {
     const npc = this.npcs.find((n) => n.config.id === id);
-    if (!npc) return;
-    const dist = Math.hypot(npc.group.position.x - playerX, npc.group.position.z - playerZ);
+    if (!npc || npc.ridingBike) return;
+    npc.group.getWorldPosition(_worldPos);
+    const dist = Math.hypot(_worldPos.x - playerX, _worldPos.z - playerZ);
     npc.lastPlayerTypingAt = this.elapsed;
     if (!npc.socialStopActive) {
       npc.socialStopActive = true;
@@ -518,7 +599,9 @@ export class NpcManager {
   public releaseSocialStop(id: NpcId | null, playerX: number, playerZ: number) {
     const targets = id ? this.npcs.filter((n) => n.config.id === id) : this.npcs;
     for (const npc of targets) {
-      const dist = Math.hypot(npc.group.position.x - playerX, npc.group.position.z - playerZ);
+      if (npc.ridingBike) continue;
+      npc.group.getWorldPosition(_worldPos);
+      const dist = Math.hypot(_worldPos.x - playerX, _worldPos.z - playerZ);
       npc.socialStopActive = false;
       npc.socialStartedBeyondResume = false;
       if (dist <= PLAYER_SOCIAL_RESUME_RADIUS) {
@@ -528,13 +611,15 @@ export class NpcManager {
   }
 
   public getNearestNpcIdWithin(playerX: number, playerZ: number, maxDist: number): NpcId | null {
+    // Always prioritize the passenger riding on the bike so the player can easily chat or ask them to dismount
+    const rider = this.npcs.find((n) => n.ridingBike);
+    if (rider) return rider.config.id;
+
     let bestId: NpcId | null = null;
     let bestDist = maxDist;
     for (const npc of this.npcs) {
-      const dist = Math.hypot(
-        npc.group.position.x - playerX,
-        npc.group.position.z - playerZ
-      );
+      npc.group.getWorldPosition(_worldPos);
+      const dist = Math.hypot(_worldPos.x - playerX, _worldPos.z - playerZ);
       if (dist <= bestDist) {
         bestDist = dist;
         bestId = npc.config.id;
@@ -604,10 +689,8 @@ export class NpcManager {
     });
     if (npc.chatMemory.length > 14) npc.chatMemory.shift();
 
-    const dist = Math.hypot(
-      npc.group.position.x - playerX,
-      npc.group.position.z - playerZ
-    );
+    npc.group.getWorldPosition(_worldPos);
+    const dist = Math.hypot(_worldPos.x - playerX, _worldPos.z - playerZ);
 
     void this.requestDialogue(npc, 'chat', 0, dist, message, previousMemory);
     return true;
@@ -655,12 +738,17 @@ export class NpcManager {
     dt: number,
     playerX: number,
     playerZ: number,
+    playerHeading: number,
     playerSpeedKmh: number,
     started: boolean,
     freezeWorld: boolean,
     activeChatNpcId: NpcId | null = null
   ) {
     this.elapsed += dt;
+    this.latestPlayerX = playerX;
+    this.latestPlayerZ = playerZ;
+    this.latestPlayerHeading = playerHeading;
+    this.latestPlayerSpeedKmh = playerSpeedKmh;
 
     // 1. Decay dialogue bubbles even when world is paused (so crash reaction remains readable!)
     for (const npc of this.npcs) {
@@ -679,6 +767,10 @@ export class NpcManager {
     // 2. Evaluate social stop state for each NPC before peer crossings
     if (started) {
       for (const npc of this.npcs) {
+        if (npc.ridingBike) {
+          npc.socialStopActive = false;
+          continue;
+        }
         const distToPlayer = Math.hypot(
           npc.group.position.x - playerX,
           npc.group.position.z - playerZ
@@ -717,6 +809,7 @@ export class NpcManager {
       for (let j = i + 1; j < this.npcs.length; j++) {
         const a = this.npcs[i];
         const b = this.npcs[j];
+        if (a.ridingBike || b.ridingBike) continue;
         if (a.followingPlayer || b.followingPlayer) continue;
         if (a.socialStopActive || b.socialStopActive) continue;
         if (a.chatTimer > 0 || b.chatTimer > 0) continue;
@@ -739,6 +832,15 @@ export class NpcManager {
 
     // 4. Autonomous movement, social stop facing, energy/mood simulation, and < 5 m greeting trigger
     for (const npc of this.npcs) {
+      if (npc.ridingBike) {
+        // Subtle alive sway while riding on the rear rack
+        const wind = Math.min(0.18, Math.abs(playerSpeedKmh) * 0.008);
+        npc.leftArm.rotation.x = -0.75 + Math.sin(this.elapsed * 5.2) * wind;
+        npc.rightArm.rotation.x = -0.75 + Math.sin(this.elapsed * 5.2 + 0.6) * wind;
+        npc.playerInsideRadius = true;
+        continue;
+      }
+
       const distToPlayer = Math.hypot(
         npc.group.position.x - playerX,
         npc.group.position.z - playerZ
@@ -971,6 +1073,8 @@ export class NpcManager {
         secondsAgo: Math.max(0, Math.round(this.elapsed - turn.atElapsed)),
       }));
 
+    const otherRider = this.npcs.find((n) => n.ridingBike && n.config.id !== npc.config.id);
+
     try {
       const response = await fetch('/api/npc/dialogue', {
         method: 'POST',
@@ -986,13 +1090,16 @@ export class NpcManager {
           chatMemory,
           userMessage,
           isFollowing: npc.followingPlayer,
+          isRidingBike: npc.ridingBike,
+          bikeSpeedKmh: Math.round(Math.abs(this.latestPlayerSpeedKmh)),
+          bikeOccupiedBy: otherRider ? otherRider.config.name : '',
           lastPeerInteraction: npc.lastPeerSummary || undefined,
         }),
       });
 
       const payload = (await response.json().catch(() => ({}))) as {
         line?: string;
-        action?: 'SEGUIR' | 'DETENERSE' | null;
+        action?: 'SEGUIR' | 'DETENERSE' | 'SUBIR' | 'BAJAR' | null;
         error?: string;
         code?: string;
         quotaWindow?: 'minute' | 'day' | 'cooldown' | 'unknown';
@@ -1030,30 +1137,52 @@ export class NpcManager {
       }
 
       // Defensive strip in case any [ACCION:...] tag ever reached the client
-      const inlineMatch = payload.line.match(/\[\s*ACCION\s*:\s*(SEGUIR|DETENERSE)\s*\]/i);
+      const inlineMatch = payload.line.match(/\[\s*ACCION\s*:\s*(SEGUIR|DETENERSE|SUBIR|BAJAR)\s*\]/i);
       const action =
-        payload.action === 'SEGUIR' || payload.action === 'DETENERSE'
+        payload.action === 'SEGUIR' ||
+        payload.action === 'DETENERSE' ||
+        payload.action === 'SUBIR' ||
+        payload.action === 'BAJAR'
           ? payload.action
           : inlineMatch
-            ? (inlineMatch[1].toUpperCase() as 'SEGUIR' | 'DETENERSE')
+            ? (inlineMatch[1].toUpperCase() as 'SEGUIR' | 'DETENERSE' | 'SUBIR' | 'BAJAR')
             : null;
-      const visibleLine = payload.line
+      let visibleLine = payload.line
         .replace(/\[\s*ACCION\s*:[^\]]*\]/gi, '')
         .replace(/\s+/g, ' ')
         .trim();
 
-      if (action === 'SEGUIR') {
+      if (action === 'SEGUIR' && !npc.ridingBike) {
         npc.followingPlayer = true;
         npc.socialStopActive = false;
         npc.socialSuppressedUntilExit = false;
         npc.chatTimer = 0;
         npc.chatPartnerId = null;
         npc.restingTimer = 0;
-      } else if (action === 'DETENERSE') {
+      } else if (action === 'DETENERSE' && !npc.ridingBike) {
         npc.followingPlayer = false;
         npc.socialStopActive = false;
         npc.socialStartedBeyondResume = false;
         npc.socialSuppressedUntilExit = distanceMeters <= PLAYER_SOCIAL_RESUME_RADIUS;
+      } else if (action === 'SUBIR' && !npc.ridingBike) {
+        if (npc.mood === 'molesto') {
+          // Extra guard: never mount an upset NPC even if an action slipped through
+        } else {
+          const mounted = this.mountNpcOnBike(npc);
+          if (!mounted) {
+            visibleLine = '¡Ya va otro vecino atrás, mejor te acompaño luego!';
+          }
+        }
+      } else if (action === 'BAJAR' && npc.ridingBike) {
+        if (Math.abs(this.latestPlayerSpeedKmh) >= DISMOUNT_MAX_SPEED_KMH) {
+          visibleLine = '¡Detén la bicicleta primero para que pueda bajarme!';
+        } else {
+          const rightX = Math.cos(this.latestPlayerHeading);
+          const rightZ = -Math.sin(this.latestPlayerHeading);
+          const dx = this.latestPlayerX + rightX * 1.45;
+          const dz = this.latestPlayerZ + rightZ * 1.45;
+          this.dismountNpcToWorld(npc, dx, dz);
+        }
       }
 
       npc.bubbleText = visibleLine;
@@ -1083,17 +1212,15 @@ export class NpcManager {
     playerZ: number
   ): NpcHudItem[] {
     return this.npcs.map((npc) => {
-      _projVec.set(npc.group.position.x, npc.group.position.y + 2.38, npc.group.position.z);
+      npc.group.getWorldPosition(_worldPos);
+      _projVec.set(_worldPos.x, _worldPos.y + 2.38, _worldPos.z);
       _projVec.project(camera);
 
       const inFront = _projVec.z >= -1 && _projVec.z <= 1;
       const sx = (_projVec.x * 0.5 + 0.5) * viewportW;
       const sy = (-_projVec.y * 0.5 + 0.5) * viewportH;
-      const dist = camera.position.distanceTo(npc.group.position);
-      const distanceMeters = Math.hypot(
-        npc.group.position.x - playerX,
-        npc.group.position.z - playerZ
-      );
+      const dist = camera.position.distanceTo(_worldPos);
+      const distanceMeters = Math.hypot(_worldPos.x - playerX, _worldPos.z - playerZ);
       const visible =
         inFront &&
         dist < 58 &&

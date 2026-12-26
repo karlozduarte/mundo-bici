@@ -240,6 +240,16 @@ export default function App() {
     engineRef.current?.resetRide();
   }, []);
 
+  const handleNewGame = useCallback(() => {
+    setManualChatNpcId(null);
+    setDismissedNearbyId(null);
+    setChatText('');
+    setChatFocused(false);
+    setMapOpen(false);
+    engineRef.current?.setKeyboardEnabled(true);
+    engineRef.current?.startNewGame();
+  }, []);
+
   const bindVirtualControl = useCallback((key: keyof ControlState) => {
     const release = () => engineRef.current?.setVirtualControl(key, false);
     return {
@@ -395,19 +405,31 @@ export default function App() {
           className="pointer-events-none fixed right-5 top-4 z-20 flex flex-col items-end"
           aria-live="polite"
         >
-          <div className="flex items-baseline gap-1.5 rounded-xl border border-slate-900/10 bg-white/92 px-3.5 py-1.5 shadow-sm">
-            <span className="text-xs font-medium text-slate-600">Puntos</span>
-            <span
-              className={`font-mono text-xl font-semibold leading-none tabular-nums ${
-                hud.score === 0
-                  ? 'text-rose-700'
-                  : hud.score <= 50
-                    ? 'text-amber-800'
-                    : 'text-slate-900'
-              }`}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleNewGame}
+              title="Terminar partida e iniciar una nueva"
+              aria-label="Terminar juego e iniciar uno nuevo"
+              className="pointer-events-auto inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-900/10 bg-white/92 px-3 text-xs font-semibold text-slate-700 shadow-sm transition-colors hover:bg-rose-50 hover:text-rose-800 hover:border-rose-200 focus-visible:outline-2 focus-visible:outline-teal-700 whitespace-nowrap"
             >
-              {hud.score}
-            </span>
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Nuevo juego</span>
+            </button>
+            <div className="flex items-baseline gap-1.5 rounded-xl border border-slate-900/10 bg-white/92 px-3.5 py-1.5 shadow-sm">
+              <span className="text-xs font-medium text-slate-600">Puntos</span>
+              <span
+                className={`font-mono text-xl font-semibold leading-none tabular-nums ${
+                  hud.score === 0
+                    ? 'text-rose-700'
+                    : hud.score <= 50
+                      ? 'text-amber-800'
+                      : 'text-slate-900'
+                }`}
+              >
+                {hud.score}
+              </span>
+            </div>
           </div>
           {hud.lastPenalty && (
             <div

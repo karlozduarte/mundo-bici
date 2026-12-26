@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 
 type NpcId = 'sofia' | 'mateo' | 'clara';
 type NpcEvent = 'chat';
-type NpcAction = 'SEGUIR' | 'DETENERSE' | null;
+type NpcAction = 'SEGUIR' | 'DETENERSE' | 'SUBIR' | 'BAJAR' | null;
 
 interface NpcProfile {
   name: string;
@@ -74,6 +74,9 @@ interface DialogueBody {
   userMessage?: unknown;
   lastPeerInteraction?: unknown;
   isFollowing?: unknown;
+  isRidingBike?: unknown;
+  bikeSpeedKmh?: unknown;
+  bikeOccupiedBy?: unknown;
 }
 
 // Strict server-side global cooldown tracking (6 s) to prevent Gemini rate-limit errors
@@ -241,6 +244,9 @@ async function createServer() {
     const chatMemory = sanitizeChatMemory(body.chatMemory);
     const lastPeerInteraction = sanitizeText(body.lastPeerInteraction, 140);
     const isFollowing = body.isFollowing === true;
+    const isRidingBike = body.isRidingBike === true;
+    const bikeSpeedKmh = Math.round(clampFiniteNumber(body.bikeSpeedKmh, 0, 80, 0));
+    const bikeOccupiedBy = sanitizeText(body.bikeOccupiedBy, 32);
 
     // Record cooldown timestamp before calling upstream to prevent parallel bursts
     lastGlobalCallAt = now;
@@ -276,25 +282,48 @@ async function createServer() {
       `Eres ${profile.name}, ${profile.role} en el vecindario soleado Barrio del Sol.`,
       `Personalidad: ${profile.personality}`,
       'Responde siempre en español natural como diálogo hablado en primera persona.',
-      'Reglas estrictas: responde directamente al mensaje del ciclista en 1 o 2 frases breves (máximo 28 palabras en total). Sin comillas envolventes, sin asteriscos, sin emojis y sin acotaciones de acción en el texto hablado.',
-      'Mantén coherencia con tu energía, tu estado de ánimo actual, la conversación previa, los encuentros y cualquier choque reciente con el ciclista.',
-      'ACCIONES FÍSICAS OPCIONALES: Solo al final de tu respuesta, puedes añadir UNA de estas etiquetas exactas si corresponde:',
-      '- Si el ciclista te pide acercarte, venir hacia él o seguirlo (ej. "ven hacia mí", "sígueme", "acércate") y según tu personalidad, energía, humor y choques recientes aceptas ir, termina con [ACCION:SEGUIR].',
-      '- Si estás muy molesto (por ejemplo porque te chocó) o muy cansado, puedes negarte a acercarte o dejar de seguirlo: dilo con naturalidad y NO pongas [ACCION:SEGUIR] (usa [ACCION:DETENERSE] si estabas siguiéndolo).',
-      '- Si el ciclista te pide detenerte, quedarte ahí o volver a tu paseo (ej. "detente", "para", "ya no me sigas", "vuelve a caminar"), termina con [ACCION:DETENERSE].',
-      '- Si el mensaje no pide moverte ni cambiar tu estado, no añadas ninguna etiqueta.',
+      'En el campo "reply" escribe 1 o 2 frases breves (máximo 28 palabras en total), sin comillas envolventes, sin asteriscos, sin emojis y sin acotaciones ni etiquetas.',
+      'Mantén coherencia estricta entre lo que dices en "reply" y los campos "acepta" y "action":',
+      '- Si el ciclista te pide acercarte, venir hacia él o seguirlo: si aceptas, pon acepta=true y action="SEGUIR". Si te niegas (por ejemplo por mal humor, choque reciente o cansancio), pon acepta=false y action="NINGUNA".',
+      '- Si te pide detenerte, quedarte ahí o volver a caminar: pon acepta=true y action="DETENERSE".',
+      '- Si te pide subirte a la bicicleta ("súbete", "sube", "monta conmigo"):',
+      '  * Si ya estás subido en la bicicleta, o si otro vecino ocupa el asiento trasero, o si estás molesto/sorprendido por un choque reciente o prefieres no subirte según tu humor y personalidad: di que no con naturalidad en "reply", pon acepta=false y action="NINGUNA".',
+      '  * SOLO si en "reply" aceptas claramente subirte ahora mismo (y estás a pie y el asiento está libre), pon acepta=true y action="SUBIR".',
+      '- Si te pide bajarte de la bicicleta ("bájate", "baja", "déjame aquí"):',
+      '  * Si la bicicleta está en movimiento (velocidad >= 2 km/h), pídele detenerla primero en "reply", pon acepta=false y action="NINGUNA".',
+      '  * Si estás subido y la bicicleta está detenida (velocidad < 2 km/h), acepta bajarte en "reply", pon acepta=true y action="BAJAR".',
+      '- Si el mensaje no pide ninguna acción física (solo conversación), pon acepta=false y action="NINGUNA".',
+      'REGLA CRÍTICA: si en "reply" dices "no", te niegas o dudas, "acepta" DEBE ser false y "action" DEBE ser "NINGUNA".',
     ].join(' ');
+
+    const bikeStatus = isRidingBike
+      ? 'subido en la bicicleta con el ciclista'
+      : bikeOccupiedBy
+        ? `a pie (el asiento trasero ya lo ocupa ${bikeOccupiedBy})`
+        : 'a pie';
 
     const userPrompt = [
       eventSummary,
-      `Estado interno actual: energía ${energy}/100, estado de ánimo ${mood}, siguiendo al ciclista: ${isFollowing ? 'sí' : 'no'}.`,
+      `Estado interno actual: energía ${energy}/100, estado de ánimo ${mood}, siguiendo al ciclista: ${isFollowing ? 'sí' : 'no'}, posición: ${bikeStatus}, velocidad actual de la bici: ${bikeSpeedKmh} km/h.`,
       `Historial de encuentros y choques previos: ${historyText}.`,
       `Memoria de conversación previa con el ciclista: ${chatText}.`,
       peerLine,
-      'Escribe lo que dices en este instante (y al final, solo si aplica, [ACCION:SEGUIR] o [ACCION:DETENERSE]):',
+      'Devuelve el JSON con "reply", "acepta" y "action".',
     ]
       .filter(Boolean)
       .join('\n');
+
+    const safeNoPrefix = /^no\s+(hay\s+problema|te\s+preocupes|pasa\s+nada|faltaba\s+más|dudes|lo\s+pienses)\b/i;
+    const refusalPatterns = [
+      /\bno\s+(quiero|puedo|pienso|voy|me\s+subo|me\s+subiría|me\s+atrevo|me\s+siento|tengo\s+ganas|creo|me\s+apetece|me\s+bajo|me\s+acerco|te\s+sigo|gracias|estoy\s+de\s+humor|estoy\s+list[oa])\b/i,
+      /\b(ni\s+loc[oa]|ni\s+hablar|ni\s+en\s+sueños|de\s+ninguna\s+manera|mejor\s+no|prefiero\s+(no|caminar|quedarme|ir\s+a\s+pie)|ahora\s+no|hoy\s+no|por\s+ahora\s+no|otro\s+día|otro\s+momento|en\s+otro\s+momento|paso\b|olvídalo|olvidalo|déjame\s+en\s+paz|dejame\s+en\s+paz|no\s+confío|no\s+confio|nunca\s+me\s+subiría|con\s+ese\s+golpe|todavía\s+me\s+duele|detén\s+la\s+bici|para\s+la\s+bici|frena\s+primero|primero\s+frena|primero\s+detente|está\s+en\s+marcha|va\s+en\s+movimiento)\b/i,
+      /^(no[,.\s!]|nop\b|nah\b|jamás\b|jamas\b|nunca\b)/i,
+    ];
+    const expressesRefusal = (text: string): boolean => {
+      const t = text.trim();
+      if (!t || safeNoPrefix.test(t)) return false;
+      return refusalPatterns.some((re) => re.test(t));
+    };
 
     try {
       const interaction = await ai.interactions.create({
@@ -304,16 +333,55 @@ async function createServer() {
         generation_config: {
           thinking_level: 'minimal',
         },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              reply: {
+                type: 'string',
+                description: 'Diálogo hablado en primera persona en español (máx 28 palabras).',
+              },
+              acepta: {
+                type: 'boolean',
+                description: 'true solo si en reply aceptas ejecutar una acción física; false si te niegas o no hay orden.',
+              },
+              action: {
+                type: 'string',
+                enum: ['NINGUNA', 'SEGUIR', 'DETENERSE', 'SUBIR', 'BAJAR'],
+                description: 'Acción coherente con reply. Si acepta es false, debe ser NINGUNA.',
+              },
+            },
+            required: ['reply', 'acepta', 'action'],
+          },
+        },
         store: false,
       });
 
-      const rawText = interaction.output_text ?? '';
-      const actionMatch = rawText.match(/\[\s*ACCION\s*:\s*(SEGUIR|DETENERSE)\s*\]/i);
-      const action: NpcAction = actionMatch
-        ? (actionMatch[1].toUpperCase() as 'SEGUIR' | 'DETENERSE')
-        : null;
+      const rawText = (interaction.output_text ?? '').trim();
+      let replyRaw = '';
+      let acepta = false;
+      let rawAction = 'NINGUNA';
 
-      const cleaned = rawText
+      try {
+        const parsed = JSON.parse(rawText) as {
+          reply?: unknown;
+          acepta?: unknown;
+          action?: unknown;
+        };
+        replyRaw = typeof parsed.reply === 'string' ? parsed.reply : '';
+        acepta = parsed.acepta === true;
+        rawAction = typeof parsed.action === 'string' ? parsed.action.toUpperCase().trim() : 'NINGUNA';
+      } catch {
+        // Fallback if upstream ever returned plain text instead of strict JSON
+        const inlineMatch = rawText.match(/\[\s*ACCION\s*:\s*(SEGUIR|DETENERSE|SUBIR|BAJAR)\s*\]/i);
+        replyRaw = rawText;
+        rawAction = inlineMatch ? inlineMatch[1].toUpperCase() : 'NINGUNA';
+        acepta = Boolean(inlineMatch);
+      }
+
+      const cleaned = replyRaw
         .replace(/\[\s*ACCION\s*:[^\]]*\]/gi, '')
         .replace(/^["'«»“”]+|["'«»“”]+$/g, '')
         .replace(/\s+/g, ' ')
@@ -326,6 +394,34 @@ async function createServer() {
           code: 'EMPTY_RESPONSE',
         });
         return;
+      }
+
+      let action: NpcAction =
+        acepta &&
+        (rawAction === 'SEGUIR' ||
+          rawAction === 'DETENERSE' ||
+          rawAction === 'SUBIR' ||
+          rawAction === 'BAJAR')
+          ? rawAction
+          : null;
+
+      // Cross-check action against actual spoken reply and physical constraints
+      if (action === 'SUBIR') {
+        if (isRidingBike || Boolean(bikeOccupiedBy) || mood === 'molesto' || expressesRefusal(cleaned)) {
+          action = null;
+        }
+      } else if (action === 'SEGUIR') {
+        if (isRidingBike || expressesRefusal(cleaned)) {
+          action = null;
+        }
+      } else if (action === 'BAJAR') {
+        if (!isRidingBike || bikeSpeedKmh >= 2 || expressesRefusal(cleaned)) {
+          action = null;
+        }
+      } else if (action === 'DETENERSE') {
+        if (isRidingBike) {
+          action = null;
+        }
       }
 
       res.json({ line: cleaned, action });
