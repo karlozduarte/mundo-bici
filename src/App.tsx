@@ -16,6 +16,8 @@ import {
   VolumeX,
   ArrowUp,
   ArrowDown,
+  Send,
+  X,
 } from 'lucide-react';
 import { TownMap } from './components/TownMap';
 import { BikeGameEngine } from './game/engine';
@@ -26,6 +28,7 @@ import {
   ControlState,
   DistrictDef,
   HudSnapshot,
+  NpcId,
   TimeOfDay,
 } from './game/types';
 
@@ -50,11 +53,15 @@ const INITIAL_HUD: HudSnapshot = {
   inCity: true,
   gameOver: false,
   gameOverReason: null,
+  npcs: [],
+  nearbyNpcId: null,
 };
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<BikeGameEngine | null>(null);
+  const chatFormRef = useRef<HTMLFormElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [districts, setDistricts] = useState<DistrictDef[]>([]);
@@ -65,6 +72,31 @@ export default function App() {
   const [dockOpen, setDockOpen] = useState(true);
   const [mapOpen, setMapOpen] = useState(false);
   const [contextLost, setContextLost] = useState(false);
+  const [manualChatNpcId, setManualChatNpcId] = useState<NpcId | null>(null);
+  const [dismissedNearbyId, setDismissedNearbyId] = useState<NpcId | null>(null);
+  const [chatText, setChatText] = useState('');
+  const [chatFocused, setChatFocused] = useState(false);
+
+  const openChatForNpc = useCallback((npcId: NpcId) => {
+    setDismissedNearbyId(null);
+    setManualChatNpcId(npcId);
+    engineRef.current?.engageNpcSocialStop(npcId);
+    window.setTimeout(() => {
+      chatInputRef.current?.focus();
+    }, 0);
+  }, []);
+
+  const closeChat = useCallback((dismissProximity = false, currentNearbyId: NpcId | null = null, closingNpcId: NpcId | null = null) => {
+    chatInputRef.current?.blur();
+    setChatFocused(false);
+    setManualChatNpcId(null);
+    if (dismissProximity && currentNearbyId) {
+      setDismissedNearbyId(currentNearbyId);
+    }
+    engineRef.current?.releaseNpcSocialStop(closingNpcId ?? currentNearbyId);
+    engineRef.current?.setKeyboardEnabled(true);
+    engineRef.current?.focusCanvas();
+  }, []);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -73,12 +105,20 @@ export default function App() {
     const engine = new BikeGameEngine(
       container,
       (snapshot) => setHud(snapshot),
-      () => setContextLost(true)
+      () => setContextLost(true),
+      (npcId) => openChatForNpc(npcId)
     );
     engineRef.current = engine;
     setDistricts(engine.getDistricts());
 
     const handleGlobalKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
       if (e.code === 'KeyH') {
         setDockOpen((prev) => !prev);
       } else if (e.code === 'KeyM') {
@@ -98,7 +138,66 @@ export default function App() {
       engine.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [openChatForNpc]);
+
+  // Reset proximity dismissal once the player rides away from that NPC
+  useEffect(() => {
+    if (dismissedNearbyId && hud.nearbyNpcId !== dismissedNearbyId) {
+      setDismissedNearbyId(null);
+    }
+  }, [hud.nearbyNpcId, dismissedNearbyId]);
+
+  const activeChatNpcId: NpcId | null =
+    hud.started && !hud.gameOver
+      ? manualChatNpcId ??
+        (hud.nearbyNpcId && hud.nearbyNpcId !== dismissedNearbyId ? hud.nearbyNpcId : null)
+      : null;
+
+  const activeChatNpc = activeChatNpcId
+    ? hud.npcs.find((n) => n.id === activeChatNpcId) ?? null
+    : null;
+
+  useEffect(() => {
+    engineRef.current?.setActiveChatNpc(activeChatNpcId);
+  }, [activeChatNpcId]);
+
+  // Close manual chat / re-enable keyboard when clicking outside the chat bar
+  useEffect(() => {
+    if (!chatFocused && !manualChatNpcId) return;
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      if (chatFormRef.current && chatFormRef.current.contains(e.target as Node)) {
+        return;
+      }
+      if (chatFocused) {
+        chatInputRef.current?.blur();
+        setChatFocused(false);
+        engineRef.current?.setKeyboardEnabled(true);
+      }
+      if (manualChatNpcId) {
+        engineRef.current?.releaseNpcSocialStop(manualChatNpcId);
+        setManualChatNpcId(null);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown);
+    return () => document.removeEventListener('pointerdown', handleOutsidePointerDown);
+  }, [chatFocused, manualChatNpcId]);
+
+  const handleChatSubmit = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!activeChatNpcId) return;
+      const trimmed = chatText.trim();
+      if (!trimmed) return;
+      const sent = engineRef.current?.sendNpcMessage(activeChatNpcId, trimmed);
+      if (!sent) return;
+      setChatText('');
+      chatInputRef.current?.blur();
+      setChatFocused(false);
+      engineRef.current?.setKeyboardEnabled(true);
+      engineRef.current?.focusCanvas();
+    },
+    [activeChatNpcId, chatText]
+  );
 
   const handleStart = useCallback(() => {
     (document.activeElement as HTMLElement | null)?.blur?.();
@@ -133,6 +232,11 @@ export default function App() {
   }, []);
 
   const handleReset = useCallback(() => {
+    setManualChatNpcId(null);
+    setDismissedNearbyId(null);
+    setChatText('');
+    setChatFocused(false);
+    engineRef.current?.setKeyboardEnabled(true);
     engineRef.current?.resetRide();
   }, []);
 
@@ -167,6 +271,85 @@ export default function App() {
     <div className="relative h-screen w-screen overflow-hidden bg-[#a8cfe8] text-slate-900">
       {/* Dedicated WebGL Canvas Container */}
       <div ref={mountRef} className="absolute inset-0 z-0" />
+
+      {/* Overhead Name Tags, Mood/Energy & Speech Bubbles for Autonomous NPCs */}
+      <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
+        {hud.npcs.map((npc) => {
+          if (!npc.visible) return null;
+          const hasBubble = npc.bubbleLoading || Boolean(npc.bubbleText) || Boolean(npc.bubbleError);
+          return (
+            <div
+              key={npc.id}
+              className="absolute left-0 top-0 flex flex-col items-center will-change-transform"
+              style={{
+                transform: `translate3d(${npc.screenX}px, ${npc.screenY}px, 0) translate(-50%, -100%)`,
+              }}
+            >
+              {hasBubble && (
+                <div
+                  className={`relative mb-1.5 max-w-[240px] rounded-xl border px-3 py-2 text-center text-xs leading-snug shadow-md ${
+                    npc.bubbleError && !npc.bubbleText
+                      ? 'border-rose-200 bg-rose-50/95 text-rose-800'
+                      : npc.bubbleError && npc.bubbleText
+                        ? 'border-amber-200 bg-amber-50/96 text-slate-900'
+                        : npc.bubbleKind === 'peer'
+                          ? 'border-slate-900/10 bg-[#faf7f0]/95 text-slate-800'
+                          : 'border-slate-900/12 bg-white/96 text-slate-900'
+                  }`}
+                  role={npc.bubbleError && !npc.bubbleText ? 'alert' : 'status'}
+                >
+                  {npc.bubbleLoading ? (
+                    <span className="inline-flex items-center gap-1 text-slate-500">
+                      Pensando...
+                    </span>
+                  ) : npc.bubbleError && npc.bubbleText ? (
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[10px] font-semibold text-amber-800">
+                        {npc.bubbleError}
+                      </span>
+                      <span>{npc.bubbleText}</span>
+                    </div>
+                  ) : npc.bubbleError ? (
+                    <span>{npc.bubbleError}</span>
+                  ) : (
+                    <span>{npc.bubbleText}</span>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className={`absolute -bottom-1.5 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-b border-r ${
+                      npc.bubbleError && !npc.bubbleText
+                        ? 'border-rose-200 bg-rose-50/95'
+                        : npc.bubbleError && npc.bubbleText
+                          ? 'border-amber-200 bg-amber-50/96'
+                          : npc.bubbleKind === 'peer'
+                            ? 'border-slate-900/10 bg-[#faf7f0]/95'
+                            : 'border-slate-900/12 bg-white/96'
+                    }`}
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => openChatForNpc(npc.id)}
+                title={`Hablar con ${npc.name}`}
+                className={`pointer-events-auto flex flex-col items-center whitespace-nowrap rounded-lg px-2 py-0.5 text-center shadow-sm transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-teal-700 ${
+                  activeChatNpcId === npc.id
+                    ? 'bg-white ring-2 ring-[#0d7a73]'
+                    : 'bg-white/88'
+                }`}
+              >
+                <span className="text-[11px] font-bold leading-tight text-slate-900">
+                  {npc.name}
+                </span>
+                <span className="text-[10px] font-medium leading-tight text-slate-600 tabular-nums">
+                  {npc.mood} · {npc.energy}%
+                </span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
 
       {/* WebGL Context Loss Fallback */}
       {contextLost && (
@@ -281,9 +464,11 @@ export default function App() {
             <div className="mt-4 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-slate-500">
               <span>W / ↑ Pedalear</span>
               <span aria-hidden="true">·</span>
-              <span>A / D Girar</span>
+              <span>S / ↓ Frenar o retroceder</span>
               <span aria-hidden="true">·</span>
-              <span>S o Espacio Frenar</span>
+              <span>A / D o ← / → Girar</span>
+              <span aria-hidden="true">·</span>
+              <span>Espacio Freno de mano</span>
               <span aria-hidden="true">·</span>
               <span>B Timbre</span>
             </div>
@@ -382,6 +567,73 @@ export default function App() {
             </button>
           </div>
         </>
+      )}
+
+      {/* Discreet Interactive NPC Chat Bar */}
+      {activeChatNpc && (
+        <form
+          ref={chatFormRef}
+          onSubmit={handleChatSubmit}
+          className={`fixed left-1/2 z-30 flex w-[min(430px,calc(100vw-2rem))] -translate-x-1/2 items-center gap-2 rounded-xl border border-slate-900/14 bg-white/95 px-3 py-2 shadow-lg transition-[bottom] duration-200 ${
+            dockOpen ? 'bottom-[104px] sm:bottom-[92px]' : 'bottom-12'
+          }`}
+          role="region"
+          aria-label={`Chat con ${activeChatNpc.name}`}
+        >
+          <span className="shrink-0 text-xs font-bold text-[#0d7a73]">
+            {activeChatNpc.name}
+          </span>
+          <input
+            ref={chatInputRef}
+            type="text"
+            value={chatText}
+            maxLength={240}
+            onChange={(e) => {
+              setChatText(e.target.value);
+              if (activeChatNpcId) {
+                engineRef.current?.notifyNpcTyping(activeChatNpcId);
+              }
+            }}
+            onFocus={() => {
+              setChatFocused(true);
+              engineRef.current?.setKeyboardEnabled(false);
+              if (activeChatNpcId) {
+                engineRef.current?.notifyNpcTyping(activeChatNpcId);
+              }
+            }}
+            onBlur={() => {
+              setChatFocused(false);
+              engineRef.current?.setKeyboardEnabled(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeChat(true, hud.nearbyNpcId, activeChatNpcId);
+              }
+            }}
+            placeholder={`Escríbele a ${activeChatNpc.name}...`}
+            aria-label={`Mensaje para ${activeChatNpc.name}`}
+            className="min-w-0 flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none sm:text-sm"
+          />
+          <button
+            type="submit"
+            disabled={!chatText.trim()}
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#0d7a73] px-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09615b] disabled:opacity-40 whitespace-nowrap"
+          >
+            <Send className="h-3.5 w-3.5" />
+            <span>Enviar</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => closeChat(true, hud.nearbyNpcId, activeChatNpcId)}
+            aria-label="Cerrar chat"
+            title="Cerrar (Escape)"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </form>
       )}
 
       {/* Unified Collapsible Bottom Control Dock */}

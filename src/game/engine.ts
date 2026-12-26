@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { BikeAudio } from './audio';
 import { BicycleRig, createBicycleRig } from './bicycle';
+import { NpcManager } from './npcs';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
 import {
   BikeColorId,
@@ -10,6 +11,7 @@ import {
   DistrictDef,
   GameOverReason,
   HudSnapshot,
+  NpcId,
   ScorePenalty,
   STORAGE_KEY,
   TimeOfDay,
@@ -97,6 +99,7 @@ export class BikeGameEngine {
   private container: HTMLElement;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
   private onContextLost?: () => void;
+  private onNpcClick?: (npcId: NpcId) => void;
 
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
@@ -105,6 +108,7 @@ export class BikeGameEngine {
   private hemiLight: THREE.HemisphereLight;
   private textures: ProceduralTextureSet;
   private world: TownWorld;
+  private npcs: NpcManager;
   private bike: BicycleRig;
   private audio: BikeAudio;
   private isSoftwareGl: boolean;
@@ -140,8 +144,12 @@ export class BikeGameEngine {
   private lookYawOffset = 0;
   private lookPitchOffset = 0;
   private isDragging = false;
+  private pointerDownX = 0;
+  private pointerDownY = 0;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private keyboardEnabled = true;
+  private activeChatNpcId: NpcId | null = null;
 
   // Inputs
   private keys: ControlState = {
@@ -175,7 +183,7 @@ export class BikeGameEngine {
   private boundKeyUp: (e: KeyboardEvent) => void;
   private boundPointerDown: (e: PointerEvent) => void;
   private boundPointerMove: (e: PointerEvent) => void;
-  private boundPointerUp: () => void;
+  private boundPointerUp: (e: PointerEvent) => void;
   private boundBlur: () => void;
   private boundContextLost: (e: Event) => void;
   private boundContextRestored: () => void;
@@ -183,11 +191,13 @@ export class BikeGameEngine {
   constructor(
     container: HTMLElement,
     onHudUpdate: (snapshot: HudSnapshot) => void,
-    onContextLost?: () => void
+    onContextLost?: () => void,
+    onNpcClick?: (npcId: NpcId) => void
   ) {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
     this.onContextLost = onContextLost;
+    this.onNpcClick = onNpcClick;
 
     // Load saved progress from localStorage
     try {
@@ -237,6 +247,9 @@ export class BikeGameEngine {
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
     this.renderer.domElement.style.cursor = 'grab';
+    this.renderer.domElement.style.outline = 'none';
+    this.renderer.domElement.tabIndex = 0;
+    this.renderer.domElement.setAttribute('aria-label', 'Lienzo 3D de Barrio del Sol');
     container.appendChild(this.renderer.domElement);
 
     // Scene & Fog
@@ -285,6 +298,7 @@ export class BikeGameEngine {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTextures(maxAniso);
     this.world = buildTownWorld(this.scene, this.textures, maxAniso);
+    this.npcs = new NpcManager(this.scene);
     this.bike = createBicycleRig(this.textures.contactShadow);
     this.bike.root.position.set(this.posX, 0.035, this.posZ);
     this.bike.root.rotation.y = this.heading;
@@ -313,8 +327,8 @@ export class BikeGameEngine {
     };
 
     window.addEventListener('resize', this.boundResize);
-    window.addEventListener('keydown', this.boundKeyDown);
-    window.addEventListener('keyup', this.boundKeyUp);
+    window.addEventListener('keydown', this.boundKeyDown, true);
+    window.addEventListener('keyup', this.boundKeyUp, true);
     window.addEventListener('blur', this.boundBlur);
     this.renderer.domElement.addEventListener('pointerdown', this.boundPointerDown);
     window.addEventListener('pointermove', this.boundPointerMove);
@@ -327,9 +341,46 @@ export class BikeGameEngine {
     this.scheduleNext();
   }
 
+  public focusCanvas() {
+    this.renderer.domElement.focus({ preventScroll: true });
+  }
+
+  public setKeyboardEnabled(enabled: boolean) {
+    this.keyboardEnabled = enabled;
+    if (!enabled) {
+      this.clearInputs();
+    }
+  }
+
+  public sendNpcMessage(npcId: NpcId, message: string): boolean {
+    if (!this.started || this.gameOver) return false;
+    const sent = this.npcs.sendChatMessage(npcId, message, this.posX, this.posZ);
+    this.emitHud();
+    return sent;
+  }
+
+  public setActiveChatNpc(npcId: NpcId | null) {
+    this.activeChatNpcId = npcId;
+  }
+
+  public engageNpcSocialStop(npcId: NpcId) {
+    if (!this.started || this.gameOver) return;
+    this.npcs.engageSocialStop(npcId, this.posX, this.posZ);
+  }
+
+  public notifyNpcTyping(npcId: NpcId) {
+    if (!this.started || this.gameOver) return;
+    this.npcs.notifyPlayerTyping(npcId, this.posX, this.posZ);
+  }
+
+  public releaseNpcSocialStop(npcId: NpcId | null) {
+    this.npcs.releaseSocialStop(npcId, this.posX, this.posZ);
+  }
+
   public start() {
     this.started = true;
     this.audio.unlock();
+    this.focusCanvas();
     this.emitHud();
   }
 
@@ -349,9 +400,12 @@ export class BikeGameEngine {
     this.gameOver = false;
     this.gameOverReason = null;
     this.hitCooldowns.clear();
+    this.activeChatNpcId = null;
+    this.npcs.reset();
     this.clearInputs();
     this.bike.root.position.set(this.posX, 0.035, this.posZ);
     this.bike.root.rotation.y = this.heading;
+    this.focusCanvas();
     this.emitHud();
   }
 
@@ -411,8 +465,17 @@ export class BikeGameEngine {
   }
 
   private handleKeyDown(e: KeyboardEvent) {
+    if (!this.keyboardEnabled) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+    ) {
+      return;
+    }
     const code = e.code;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+    const isSpace = code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code) || isSpace) {
       e.preventDefault();
     }
     if (!this.started && (code === 'KeyW' || code === 'ArrowUp' || code === 'Enter')) {
@@ -424,6 +487,15 @@ export class BikeGameEngine {
       }
       return;
     }
+    if (isSpace) {
+      e.stopPropagation();
+      this.keys.handbrake = true;
+      if (this.started) {
+        this.speed = 0;
+        this.emitHud();
+      }
+      return;
+    }
     switch (code) {
       case 'KeyW':
       case 'ArrowUp':
@@ -432,9 +504,6 @@ export class BikeGameEngine {
       case 'KeyS':
       case 'ArrowDown':
         this.keys.brake = true;
-        break;
-      case 'Space':
-        this.keys.handbrake = true;
         break;
       case 'KeyA':
       case 'ArrowLeft':
@@ -458,6 +527,10 @@ export class BikeGameEngine {
   }
 
   private handleKeyUp(e: KeyboardEvent) {
+    if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
+      this.keys.handbrake = false;
+      return;
+    }
     switch (e.code) {
       case 'KeyW':
       case 'ArrowUp':
@@ -466,9 +539,6 @@ export class BikeGameEngine {
       case 'KeyS':
       case 'ArrowDown':
         this.keys.brake = false;
-        break;
-      case 'Space':
-        this.keys.handbrake = false;
         break;
       case 'KeyA':
       case 'ArrowLeft':
@@ -486,7 +556,10 @@ export class BikeGameEngine {
   }
 
   private handlePointerDown(e: PointerEvent) {
+    this.focusCanvas();
     this.isDragging = true;
+    this.pointerDownX = e.clientX;
+    this.pointerDownY = e.clientY;
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
     this.renderer.domElement.style.cursor = 'grabbing';
@@ -503,9 +576,26 @@ export class BikeGameEngine {
     this.lookPitchOffset = THREE.MathUtils.clamp(this.lookPitchOffset + dy * 0.004, -0.35, 0.55);
   }
 
-  private handlePointerUp() {
+  private handlePointerUp(e: PointerEvent) {
+    const wasDragging = this.isDragging;
     this.isDragging = false;
     this.renderer.domElement.style.cursor = 'grab';
+
+    if (wasDragging && this.started && !this.gameOver && this.onNpcClick) {
+      const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
+      if (moved < 6) {
+        const rect = this.renderer.domElement.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          const hitNpcId = this.npcs.raycastNpc(ndcX, ndcY, this.camera);
+          if (hitNpcId) {
+            this.npcs.engageSocialStop(hitNpcId, this.posX, this.posZ);
+            this.onNpcClick(hitNpcId);
+          }
+        }
+      }
+    }
   }
 
   private handleWindowBlur() {
@@ -574,6 +664,15 @@ export class BikeGameEngine {
     if (!this.gameOver) {
       this.world.update(dt, this.elapsed, this.posX, this.posZ, this.visitedIds);
     }
+    this.npcs.update(
+      dt,
+      this.posX,
+      this.posZ,
+      Math.abs(this.speed) * 3.6,
+      this.started,
+      this.gameOver,
+      this.activeChatNpcId
+    );
     this.stepCamera(dt);
 
     // Follow shadow frustum centered near bike
@@ -588,7 +687,7 @@ export class BikeGameEngine {
     this.renderer.render(this.scene, this.camera);
 
     this.hudEmitAccum += dt;
-    if (this.hudEmitAccum >= 0.065) {
+    if (this.hudEmitAccum >= 0.04) {
       this.hudEmitAccum = 0;
       this.emitHud();
     }
@@ -646,20 +745,32 @@ export class BikeGameEngine {
 
     const accel = this.started && (this.keys.accelerate || this.virtualControls.accelerate);
     const brake = this.started && (this.keys.brake || this.virtualControls.brake);
-    const handbrake = this.started && (this.keys.handbrake || this.virtualControls.handbrake);
+    const keyboardHandbrake = this.started && this.keys.handbrake;
+    const touchBrake = this.started && this.virtualControls.handbrake;
     const left = this.started && (this.keys.left || this.virtualControls.left);
     const right = this.started && (this.keys.right || this.virtualControls.right);
     const sprint = this.started && (this.keys.sprint || this.virtualControls.sprint);
 
     const maxSpeed = sprint ? 11.2 : 8.2; // ~40 km/h sprint, ~29.5 km/h cruise
+    const maxReverse = -2.2; // ~8 km/h gentle reverse
 
-    if (brake || handbrake) {
-      // Smooth deceleration while braking; stops cleanly at 0 without reversing
+    if (keyboardHandbrake) {
+      // Instant stop via Spacebar
+      this.speed = 0;
+    } else if (touchBrake) {
+      // Mobile touch brake button: smooth deceleration down to 0 without reversing
       const decel = 5.2 * dt;
       if (this.speed > 0) this.speed = Math.max(0, this.speed - decel);
       else if (this.speed < 0) this.speed = Math.min(0, this.speed + decel);
+    } else if (brake) {
+      // S / ArrowDown: gentle braking when moving forward, smooth reverse when stopped
+      if (this.speed > 0.2) {
+        this.speed = Math.max(0, this.speed - 5.2 * dt);
+      } else {
+        this.speed = Math.max(maxReverse, this.speed - 2.6 * dt);
+      }
     } else if (accel) {
-      // Gradual acceleration while pedal button is held
+      // Gradual acceleration while pedal key/button is held
       const rate = sprint ? 4.2 : 2.6;
       this.speed = Math.min(maxSpeed, this.speed + rate * dt);
     }
@@ -697,7 +808,9 @@ export class BikeGameEngine {
     let resolvedZ = nextZ;
     let hitObjectKey: string | null = null;
     let hitPersonKey: string | null = null;
+    let hitNamedNpcId: NpcId | null = null;
     let hitCarKey: string | null = null;
+    const preCollisionSpeedKmh = Math.abs(this.speed) * 3.6;
 
     for (let i = 0; i < this.world.colliders.length; i++) {
       const c = this.world.colliders[i];
@@ -741,6 +854,28 @@ export class BikeGameEngine {
             resolvedX += minPedDist;
           }
           hitPersonKey = `ped-${i}`;
+        }
+      }
+
+      // Circle collision against the 3 named autonomous NPCs (triggers Gemini dialogue!)
+      const npcRadius = this.npcs.getRadius();
+      const minNpcDist = radius + npcRadius;
+      const npcPositions = this.npcs.getPositions();
+      for (const npc of npcPositions) {
+        const dx = resolvedX - npc.x;
+        const dz = resolvedZ - npc.z;
+        const distSq = dx * dx + dz * dz;
+        if (distSq < minNpcDist * minNpcDist) {
+          if (distSq > 0.0001) {
+            const dist = Math.sqrt(distSq);
+            const overlap = minNpcDist - dist;
+            resolvedX += (dx / dist) * overlap;
+            resolvedZ += (dz / dist) * overlap;
+          } else {
+            resolvedX += minNpcDist;
+          }
+          hitNamedNpcId = npc.id;
+          hitPersonKey = `npc-${npc.id}`;
         }
       }
     }
@@ -801,7 +936,10 @@ export class BikeGameEngine {
         this.triggerGameOver('car');
       }
     } else if (hitPersonKey && this.started) {
-      // Person collision: keep speed, deduct 50 points
+      // Person / NPC collision: keep speed, deduct 50 points, trigger Gemini reaction if named NPC
+      if (hitNamedNpcId) {
+        this.npcs.handlePlayerCollision(hitNamedNpcId, preCollisionSpeedKmh);
+      }
       const nextAllowed = this.hitCooldowns.get(hitPersonKey) ?? -Infinity;
       if (this.elapsed >= nextAllowed) {
         this.hitCooldowns.set(hitPersonKey, this.elapsed + 1.4);
@@ -851,7 +989,10 @@ export class BikeGameEngine {
     );
     this.bike.root.rotation.y = this.heading;
 
-    const isActivelyBraking = (brake || handbrake) && Math.abs(this.speed) > 0.05;
+    const isActivelyBraking =
+      keyboardHandbrake ||
+      (touchBrake && Math.abs(this.speed) > 0.05) ||
+      (brake && this.speed > 0.2);
     this.bike.updateAnimation(dt, this.speed, this.steerAngle, this.rollAngle, accel, isActivelyBraking, sprint && accel);
 
     this.audio.update(dt, this.speed, accel, isActivelyBraking, this.started);
@@ -946,7 +1087,19 @@ export class BikeGameEngine {
     const speedKmh = Math.abs(this.speed) * 3.6;
     const speedRatio = Math.min(1, Math.abs(this.speed) / 11.2);
     const gearLabel =
-      speedKmh < 1 ? 'N' : speedKmh < 10 ? '1' : speedKmh < 18 ? '2' : speedKmh < 26 ? '3' : speedKmh < 34 ? '4' : '5';
+      this.speed < -0.15
+        ? 'R'
+        : speedKmh < 1
+          ? 'N'
+          : speedKmh < 10
+            ? '1'
+            : speedKmh < 18
+              ? '2'
+              : speedKmh < 26
+                ? '3'
+                : speedKmh < 34
+                  ? '4'
+                  : '5';
 
     this.onHudUpdate({
       speedKmh: Math.round(speedKmh),
@@ -954,7 +1107,10 @@ export class BikeGameEngine {
       headingDeg: ((THREE.MathUtils.radToDeg(this.heading) % 360) + 360) % 360,
       x: this.posX,
       z: this.posZ,
-      isBraking: (this.keys.handbrake || this.virtualControls.handbrake || this.keys.brake || this.virtualControls.brake) && Math.abs(this.speed) > 0.05,
+      isBraking:
+        this.keys.handbrake ||
+        (this.virtualControls.handbrake && Math.abs(this.speed) > 0.05) ||
+        ((this.keys.brake || this.virtualControls.brake) && this.speed > 0.2),
       isSprinting: (this.keys.sprint || this.virtualControls.sprint) && (this.keys.accelerate || this.virtualControls.accelerate),
       currentDistrict: this.currentDistrict,
       visitedIds: Array.from(this.visitedIds),
@@ -969,6 +1125,17 @@ export class BikeGameEngine {
       inCity: this.isInCity(this.posX, this.posZ),
       gameOver: this.gameOver,
       gameOverReason: this.gameOverReason,
+      npcs: this.npcs.projectToHud(
+        this.camera,
+        this.container.clientWidth || window.innerWidth,
+        Math.max(1, this.container.clientHeight || window.innerHeight),
+        this.posX,
+        this.posZ
+      ),
+      nearbyNpcId:
+        this.started && !this.gameOver
+          ? this.npcs.getNearestNpcIdWithin(this.posX, this.posZ, 6.0)
+          : null,
     });
   }
 
@@ -1006,8 +1173,8 @@ export class BikeGameEngine {
     this.saveProgress();
 
     window.removeEventListener('resize', this.boundResize);
-    window.removeEventListener('keydown', this.boundKeyDown);
-    window.removeEventListener('keyup', this.boundKeyUp);
+    window.removeEventListener('keydown', this.boundKeyDown, true);
+    window.removeEventListener('keyup', this.boundKeyUp, true);
     window.removeEventListener('blur', this.boundBlur);
     this.renderer.domElement.removeEventListener('pointerdown', this.boundPointerDown);
     window.removeEventListener('pointermove', this.boundPointerMove);
@@ -1016,6 +1183,7 @@ export class BikeGameEngine {
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.boundContextRestored);
 
     this.audio.dispose();
+    this.npcs.dispose();
     this.world.dispose();
     this.bike.dispose();
     this.textures.dispose();

@@ -54,6 +54,33 @@ export interface ScorePenalty {
 
 export type GameOverReason = 'car' | 'score';
 
+export type NpcId = 'sofia' | 'mateo' | 'clara';
+
+export type NpcMood =
+  | 'alegre'
+  | 'tranquilo'
+  | 'cansado'
+  | 'apresurado'
+  | 'molesto'
+  | 'sorprendido'
+  | 'curioso'
+  | 'sereno';
+
+export interface NpcHudItem {
+  id: NpcId;
+  name: string;
+  mood: NpcMood;
+  energy: number;
+  distanceMeters: number;
+  screenX: number;
+  screenY: number;
+  visible: boolean;
+  bubbleText: string | null;
+  bubbleLoading: boolean;
+  bubbleError: string | null;
+  bubbleKind: 'player' | 'peer' | null;
+}
+
 export interface HudSnapshot {
   speedKmh: number;
   distanceKm: number;
@@ -75,6 +102,8 @@ export interface HudSnapshot {
   inCity: boolean;
   gameOver: boolean;
   gameOverReason: GameOverReason | null;
+  npcs: NpcHudItem[];
+  nearbyNpcId: NpcId | null;
 }
 
 export const STORAGE_KEY = 'barrio_del_sol_progress_v1';
