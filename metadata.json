@@ -1,0 +1,6 @@
+{
+  "name": "Barrio del Sol",
+  "description": "Juego 3D de ciclismo tranquilo por una ciudad pequeña: controla el giro, acelera, frena y recorre cada rincón del vecindario.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
